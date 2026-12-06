@@ -205,7 +205,7 @@ else { list_FightData.visible = false; txt_FightDataTip.text = 1035.GetLocal(...
 产物：
 
 - `dist/TeammateCheckMod/{TeammateCheckMod.dll,TeammateCheckMod.json,icon.png}`
-- `dist/TeammateCheckMod-1.2.3.zip`
+- `dist/TeammateCheckMod-1.2.4.zip`
 
 `lib/CesiumLoader.SDK.dll` 取自游戏 `AstralParty_ModLoader/sdk`（3.8.1），
 `refs/game` 是当前版本的游戏程序集，仅用于编译引用，不会打进 mod。
@@ -241,6 +241,17 @@ else { list_FightData.visible = false; txt_FightDataTip.text = 1035.GetLocal(...
 - 只处理「看别人的名片」和「当前房间的组队比对」；队伍/结算里的其他展示入口不在本版范围内。
 
 ## 更新日志
+
+### 1.2.4
+
+- 给「查名片」「查战绩详情」两条服务端回调加了保护（PR #1，贡献者 @higashitaniyume）：
+  服务端回了 `errId == 0` 但 `ShowData` 为空、或回调内部抛异常时，现在会被拦下并记一条日志，
+  不再让游戏那条串行 RPC 队列卡死（原版 `RPCMsgManager.ProcessNextPushRPCMsg()` 没有 try/finally，
+  回调一抛异常 `_OnPushRPCMsg.RemoveAt(0)` 就不执行，之后所有走队列的协议全部停摆）
+- 扫描器超时不再原地重试：名片查询超时按「查不到」收尾、战绩详情超时往后推进一条；
+  换房间/清空扫描时用请求序号作废在途回调，旧回包不会把新一局的数据写脏
+- 新增编译引用 `refs/game/UniTask.dll`（拦截回调要返回 `UniTask`）
+- 发布包 zip 里改为套一层 `TeammateCheckMod/` 文件夹，解压后整个文件夹丢进 `mods/` 即可
 
 ### 1.2.3
 
