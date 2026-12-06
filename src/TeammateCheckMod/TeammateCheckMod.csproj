@@ -21,6 +21,10 @@
       <HintPath>..\..\refs\game\AstralParty.Runtime.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="UniTask">
+      <HintPath>..\..\refs\game\UniTask.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="UnityEngine.CoreModule">
       <HintPath>..\..\refs\game\UnityEngine.CoreModule.dll</HintPath>
       <Private>false</Private>

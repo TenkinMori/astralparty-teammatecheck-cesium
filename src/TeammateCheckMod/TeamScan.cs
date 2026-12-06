@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using Core.Net;
+using Cysharp.Threading.Tasks;
 using GameLogic;
 using party.model;
 using party.protocol;
@@ -10,6 +11,184 @@ using UI;
 
 namespace TeammateCheckMod
 {
+    /// <summary>
+    /// 守护 GetShowPlayerS2C / GetPlayerFightRecordS2C 服务端回调。
+    ///
+    /// 游戏原版 RPCMsgManager.ProcessNextPushRPCMsg() 是单条无 try/finally 的串行队列；
+    /// 当服务端返回 errId==0 但 ShowData/RecordData 为空（或内部解析抛异常）时，原版
+    /// PlayerCareer.UpdateData / UpdateFightRecordDetail 抛出的未捕获异常会导致
+    /// _OnPushRPCMsg.RemoveAt(0) 永不执行，后续所有走串行队列的对局协议永久卡死。
+    /// 这里在进入原版回调前做空值拦截并包住异常，确保队列始终能推进到下一条消息。
+    /// </summary>
+    internal sealed class ProfileRpcGuard
+    {
+        private const int MaxInstallsPerRpcManager = 8;
+
+        private readonly Action<string> _warn;
+
+        private RPCMsgManager _rpcManager;
+        private int _showPlayerInstalls;
+        private int _fightRecordInstalls;
+
+        private GetShowPlayerS2CRPC _showPlayerRpc;
+        private GetShowPlayerS2CRPC.OnGetShowPlayerS2CServerDelegate _showPlayerOriginal;
+        private GetShowPlayerS2CRPC.OnGetShowPlayerS2CServerDelegate _showPlayerWrapped;
+
+        private GetPlayerFightRecordS2CRPC _fightRecordRpc;
+        private GetPlayerFightRecordS2CRPC.OnGetPlayerFightRecordS2CServerDelegate _fightRecordOriginal;
+        private GetPlayerFightRecordS2CRPC.OnGetPlayerFightRecordS2CServerDelegate _fightRecordWrapped;
+
+        private int _showPlayerFaults;
+        private int _fightRecordFaults;
+
+        public ProfileRpcGuard(Action<string> warn)
+        {
+            _warn = warn;
+        }
+
+        public int ShowPlayerFaultCount { get { return _showPlayerFaults; } }
+        public int FightRecordFaultCount { get { return _fightRecordFaults; } }
+
+        public void EnsureInstalled()
+        {
+            try
+            {
+                if (!MonoSingletonProvider<NetManager>.hasInstance) return;
+                NetManager net = MonoSingletonProvider<NetManager>.inst;
+                if (net == null || net.RPC == null) return;
+
+                if (!ReferenceEquals(net.RPC, _rpcManager))
+                {
+                    _rpcManager = net.RPC;
+                    _showPlayerInstalls = 0;
+                    _fightRecordInstalls = 0;
+                    _showPlayerRpc = null;
+                    _showPlayerOriginal = null;
+                    _showPlayerWrapped = null;
+                    _fightRecordRpc = null;
+                    _fightRecordOriginal = null;
+                    _fightRecordWrapped = null;
+                }
+
+                EnsureShowPlayerGuard(net.RPC);
+                EnsureFightRecordGuard(net.RPC);
+            }
+            catch { }
+        }
+
+        public void Restore()
+        {
+            try
+            {
+                if (_showPlayerRpc != null && ReferenceEquals(_showPlayerRpc.OnGetShowPlayerS2CServerCallBackAsync, _showPlayerWrapped))
+                    _showPlayerRpc.OnGetShowPlayerS2CServerCallBackAsync = _showPlayerOriginal;
+            }
+            catch { }
+
+            try
+            {
+                if (_fightRecordRpc != null && ReferenceEquals(_fightRecordRpc.OnGetPlayerFightRecordS2CServerCallBackAsync, _fightRecordWrapped))
+                    _fightRecordRpc.OnGetPlayerFightRecordS2CServerCallBackAsync = _fightRecordOriginal;
+            }
+            catch { }
+
+            _rpcManager = null;
+            _showPlayerInstalls = 0;
+            _fightRecordInstalls = 0;
+            _showPlayerRpc = null;
+            _showPlayerOriginal = null;
+            _showPlayerWrapped = null;
+            _fightRecordRpc = null;
+            _fightRecordOriginal = null;
+            _fightRecordWrapped = null;
+        }
+
+        private void EnsureShowPlayerGuard(RPCMsgManager rpcManager)
+        {
+            GetShowPlayerS2CRPC rpc = rpcManager.GetShowPlayerS2C;
+            if (rpc == null) return;
+
+            GetShowPlayerS2CRPC.OnGetShowPlayerS2CServerDelegate current = rpc.OnGetShowPlayerS2CServerCallBackAsync;
+            if (current == null || ReferenceEquals(current, _showPlayerWrapped)) return;
+            if (_showPlayerInstalls >= MaxInstallsPerRpcManager) return;
+
+            GetShowPlayerS2CRPC.OnGetShowPlayerS2CServerDelegate original = current;
+            GetShowPlayerS2CRPC.OnGetShowPlayerS2CServerDelegate wrapped = delegate(GetShowPlayerS2C model, int errId, bool isDispatch)
+            {
+                if (errId == 0 && (model == null || model.ShowData == null))
+                {
+                    _showPlayerFaults++;
+                    _warn("GetShowPlayerS2C 回包缺少 ShowData，已跳过原版回调以避免阻塞游戏 RPC 队列。");
+                    return UniTask.CompletedTask;
+                }
+                return GuardShowPlayerAsync(original, model, errId, isDispatch);
+            };
+
+            _showPlayerInstalls++;
+            _showPlayerRpc = rpc;
+            _showPlayerOriginal = original;
+            _showPlayerWrapped = wrapped;
+            rpc.OnGetShowPlayerS2CServerCallBackAsync = wrapped;
+        }
+
+        private void EnsureFightRecordGuard(RPCMsgManager rpcManager)
+        {
+            GetPlayerFightRecordS2CRPC rpc = rpcManager.GetPlayerFightRecordS2C;
+            if (rpc == null) return;
+
+            GetPlayerFightRecordS2CRPC.OnGetPlayerFightRecordS2CServerDelegate current = rpc.OnGetPlayerFightRecordS2CServerCallBackAsync;
+            if (current == null || ReferenceEquals(current, _fightRecordWrapped)) return;
+            if (_fightRecordInstalls >= MaxInstallsPerRpcManager) return;
+
+            GetPlayerFightRecordS2CRPC.OnGetPlayerFightRecordS2CServerDelegate original = current;
+            GetPlayerFightRecordS2CRPC.OnGetPlayerFightRecordS2CServerDelegate wrapped = delegate(GetPlayerFightRecordS2C model, int errId, bool isDispatch)
+            {
+                if (errId == 0 && model == null)
+                {
+                    _fightRecordFaults++;
+                    _warn("GetPlayerFightRecordS2C 回包为空，已跳过原版回调以避免阻塞游戏 RPC 队列。");
+                    return UniTask.CompletedTask;
+                }
+                return GuardFightRecordAsync(original, model, errId, isDispatch);
+            };
+
+            _fightRecordInstalls++;
+            _fightRecordRpc = rpc;
+            _fightRecordOriginal = original;
+            _fightRecordWrapped = wrapped;
+            rpc.OnGetPlayerFightRecordS2CServerCallBackAsync = wrapped;
+        }
+
+        private async UniTask GuardShowPlayerAsync(
+            GetShowPlayerS2CRPC.OnGetShowPlayerS2CServerDelegate original,
+            GetShowPlayerS2C model, int errId, bool isDispatch)
+        {
+            try
+            {
+                await original(model, errId, isDispatch);
+            }
+            catch (Exception e)
+            {
+                _showPlayerFaults++;
+                _warn("GetShowPlayerS2C 回调异常，已拦截以避免阻塞游戏 RPC 队列: " + e.Message);
+            }
+        }
+
+        private async UniTask GuardFightRecordAsync(
+            GetPlayerFightRecordS2CRPC.OnGetPlayerFightRecordS2CServerDelegate original,
+            GetPlayerFightRecordS2C model, int errId, bool isDispatch)
+        {
+            try
+            {
+                await original(model, errId, isDispatch);
+            }
+            catch (Exception e)
+            {
+                _fightRecordFaults++;
+                _warn("GetPlayerFightRecordS2C 回调异常，已拦截以避免阻塞游戏 RPC 队列: " + e.Message);
+            }
+        }
+    }
     /// <summary>一条战绩摘要（从 5154 的 Record[] 里来）。</summary>
     internal struct ShortRecord
     {
@@ -87,6 +266,7 @@ namespace TeammateCheckMod
 
         private readonly Action<string> _info;
         private readonly Action<string> _warn;
+        private readonly ProfileRpcGuard _rpcGuard;
         private readonly int _maxRecords;
 
         private readonly Dictionary<long, PlayerHistory> _histories = new Dictionary<long, PlayerHistory>();
@@ -100,16 +280,20 @@ namespace TeammateCheckMod
         private double _nextRequestAt;
         private double _pendingAt;
         private bool _pending;
+        private int _requestSeq;
+        private PlayerHistory _pendingHistory;
+        private bool _pendingIsProfile;
         private bool _dirty = true;
         private bool _finished;
 
         public int MinTogether = 3;
 
-        public TeamScanner(int maxRecords, Action<string> info, Action<string> warn)
+        public TeamScanner(int maxRecords, Action<string> info, Action<string> warn, ProfileRpcGuard rpcGuard)
         {
             _maxRecords = Math.Max(1, Math.Min(30, maxRecords));
             _info = info;
             _warn = warn;
+            _rpcGuard = rpcGuard;
         }
 
         public bool IsDirty { get { return _dirty; } }
@@ -165,10 +349,13 @@ namespace TeammateCheckMod
 
         public void ClearLobby()
         {
-            if (_lobby.Count == 0) return;
+            if (_lobby.Count == 0 && !_pending) return;
             _lobby.Clear();
             _lobbyNames.Clear();
             _current = null;
+            _pending = false;
+            _pendingHistory = null;
+            _requestSeq++;
             _finished = false;
             _dirty = true;
         }
@@ -182,6 +369,28 @@ namespace TeammateCheckMod
             {
                 if (now - _pendingAt <= PendingTimeoutSeconds) return;
                 _pending = false;
+                _requestSeq++;
+
+                PlayerHistory timedOut = _pendingHistory;
+                bool wasProfile = _pendingIsProfile;
+                _pendingHistory = null;
+
+                if (timedOut != null)
+                {
+                    timedOut.Errors++;
+                    if (wasProfile)
+                    {
+                        timedOut.Records = new List<ShortRecord>();
+                        timedOut.Done = true;
+                        timedOut.CompletedAt = now;
+                        _dirty = true;
+                    }
+                    else if (timedOut.Records != null && timedOut.Next < timedOut.Records.Count)
+                    {
+                        timedOut.Next++;
+                    }
+                }
+
                 _warn("查询超时，跳过一步（可能是服务端没回包）。");
             }
 
@@ -241,8 +450,15 @@ namespace TeammateCheckMod
 
         private void SendProfile(PlayerHistory history, double now)
         {
+            if (_rpcGuard != null) _rpcGuard.EnsureInstalled();
+
+            int seq = ++_requestSeq;
+            int faultBefore = _rpcGuard != null ? _rpcGuard.ShowPlayerFaultCount : 0;
+
             _pending = true;
             _pendingAt = now;
+            _pendingHistory = history;
+            _pendingIsProfile = true;
             _nextRequestAt = now + RequestGapSeconds;
 
             long id = history.Id;
@@ -255,18 +471,38 @@ namespace TeammateCheckMod
             catch (Exception e)
             {
                 _pending = false;
+                _pendingHistory = null;
                 history.Records = new List<ShortRecord>();
+                history.Done = true;
+                history.CompletedAt = now;
+                _dirty = true;
                 _warn("查询名片失败(" + id + "): " + e.Message);
                 return;
             }
 
             result.OnFinished.AddOnce(delegate(RPCAsyncResult r)
             {
+                if (seq != _requestSeq) return;
                 _pending = false;
+                _pendingHistory = null;
+
                 if (r.errId != 0)
                 {
                     history.Records = new List<ShortRecord>();
+                    history.Done = true;
+                    history.CompletedAt = Now;
+                    _dirty = true;
                     _warn("查询名片返回 errId=" + r.errId + "（" + id + "），跳过该玩家。");
+                    return;
+                }
+
+                if (_rpcGuard != null && _rpcGuard.ShowPlayerFaultCount != faultBefore)
+                {
+                    history.Records = new List<ShortRecord>();
+                    history.Done = true;
+                    history.CompletedAt = Now;
+                    _dirty = true;
+                    _warn("查询名片返回异常或空数据（" + id + "），跳过该玩家。");
                     return;
                 }
 
@@ -274,6 +510,9 @@ namespace TeammateCheckMod
                 if (career == null || career.playerId != id)
                 {
                     history.Records = new List<ShortRecord>();
+                    history.Done = true;
+                    history.CompletedAt = Now;
+                    _dirty = true;
                     _warn("名片数据被别的窗口覆盖，跳过 " + id + "。");
                     return;
                 }
@@ -290,15 +529,26 @@ namespace TeammateCheckMod
 
                 history.Records = list;
                 history.Next = 0;
-                if (list.Count == 0) history.Done = true;
+                if (list.Count == 0)
+                {
+                    history.Done = true;
+                    history.CompletedAt = Now;
+                }
                 _dirty = true;
             });
         }
 
         private void SendDetail(PlayerHistory history, double now)
         {
+            if (_rpcGuard != null) _rpcGuard.EnsureInstalled();
+
+            int seq = ++_requestSeq;
+            int faultBefore = _rpcGuard != null ? _rpcGuard.FightRecordFaultCount : 0;
+
             _pending = true;
             _pendingAt = now;
+            _pendingHistory = history;
+            _pendingIsProfile = false;
             _nextRequestAt = now + RequestGapSeconds;
 
             ShortRecord rec = history.Records[history.Next];
@@ -311,6 +561,7 @@ namespace TeammateCheckMod
             catch (Exception e)
             {
                 _pending = false;
+                _pendingHistory = null;
                 history.Next++;
                 _warn("查询战绩详情失败(" + history.Id + "/" + rec.Index + "): " + e.Message);
                 return;
@@ -318,10 +569,12 @@ namespace TeammateCheckMod
 
             result.OnFinished.AddOnce(delegate(RPCAsyncResult r)
             {
+                if (seq != _requestSeq) return;
                 _pending = false;
+                _pendingHistory = null;
                 history.Next++;
 
-                if (r.errId != 0)
+                if (r.errId != 0 || (_rpcGuard != null && _rpcGuard.FightRecordFaultCount != faultBefore))
                 {
                     history.Errors++;
                     return;
