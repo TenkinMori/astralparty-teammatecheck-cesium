@@ -77,6 +77,7 @@ namespace TeammateCheckMod
         private bool _savedShowData;
         private bool _savedShowFight;
 
+        private ProfileRpcGuard _rpcGuard;
         private TeamScanner _scanner;
         private ModPanels _panel;
         private string _panelState;
@@ -93,6 +94,8 @@ namespace TeammateCheckMod
         public override void OnInitialize()
         {
             ReadConfig(true);
+            _rpcGuard = new ProfileRpcGuard(Log.Warn);
+            _rpcGuard.EnsureInstalled();
             CreateScanner();
 
             Log.Info("配置: enabled=" + _enabled
@@ -127,6 +130,7 @@ namespace TeammateCheckMod
             Restore();
             if (_panel != null) _panel.HideAll();
             if (_scanner != null) _scanner.ClearLobby();
+            if (_rpcGuard != null) _rpcGuard.Restore();
         }
 
         public override void OnUpdate()
@@ -140,6 +144,8 @@ namespace TeammateCheckMod
             double now = DateTime.UtcNow.Ticks * 1e-7;
             if (now < _nextPoll) return;
             _nextPoll = now + PollSeconds;
+
+            if (_rpcGuard != null) _rpcGuard.EnsureInstalled();
 
             try { TickCard(); }
             catch (Exception e) { Log.Warn("名片巡检失败: " + e.Message); }
@@ -357,7 +363,8 @@ namespace TeammateCheckMod
 
         private void CreateScanner()
         {
-            _scanner = new TeamScanner(_maxRecords, Log.Info, Log.Warn);
+            if (_scanner != null) _scanner.ClearLobby();
+            _scanner = new TeamScanner(_maxRecords, Log.Info, Log.Warn, _rpcGuard);
             _scanner.MinTogether = _minTogether;
             _panelState = null;
             _loggedSignature = null;
@@ -545,6 +552,7 @@ namespace TeammateCheckMod
                 string headIcon = SafeHead(player);
                 (string, bool) labelData = SafeBackground(player);
 
+                if (_rpcGuard != null) _rpcGuard.EnsureInstalled();
                 logic.account.RequestGetShowPlayerC2S(id, nick, level, headIcon, labelData, null);
                 Log.Info("正在查看名片：" + StripTags(nick));
             }
