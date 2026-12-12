@@ -36,7 +36,7 @@ namespace TeammateCheckMod
     /// 5155（单场详情）的 PlayerFightData.PlayerId 里。所以对当前房间每个人各查
     /// 一次名片拿最近 N 局的 Index，再逐局查详情，按「同一局（Time+MapType）」把
     /// 参与者归并起来，最后两两统计同场次数：近 N 局里同场 ≥ minTogether 次即判
-    /// 疑似组队，结果画在局内左下角的小浮窗里，同时写进日志。
+    /// 疑似组队；选人页面画在右下角的小浮窗里，开局后改为头像左侧的小图标（悬停看组），同时写进日志。
     /// 查询走裸 RPC / AccountLogic.RequestGetPlayerFightRecordC2S，不会弹名片窗口；
     /// 每个玩家的结果缓存 30 分钟，换一局只补查新面孔。
     /// </summary>
@@ -80,6 +80,8 @@ namespace TeammateCheckMod
         private ProfileRpcGuard _rpcGuard;
         private TeamScanner _scanner;
         private ModPanels _panel;
+        private BattleBadges _badges;
+        private Dictionary<long, string> _badgeLines = new Dictionary<long, string>();
         private string _panelState;
         private string _loggedSignature;
 
@@ -88,7 +90,7 @@ namespace TeammateCheckMod
         public override string Author { get { return "TenkinMori"; } }
         public override string Description
         {
-            get { return "别人隐藏的资料和战绩照样摊开看；开局还会静默比对当前房间每个人的近期战绩，把疑似组队的人合并成一组列出。"; }
+            get { return "别人隐藏的资料和战绩照样摊开看；开局还会静默比对当前房间每个人的近期战绩，把疑似组队的人合并成一组列出，局内在头像旁标出。"; }
         }
 
         public override void OnInitialize()
@@ -129,6 +131,7 @@ namespace TeammateCheckMod
         {
             Restore();
             if (_panel != null) _panel.HideAll();
+            if (_badges != null) _badges.Dispose();
             if (_scanner != null) _scanner.ClearLobby();
             if (_rpcGuard != null) _rpcGuard.Restore();
         }
@@ -142,6 +145,11 @@ namespace TeammateCheckMod
             // 与 TeamScanner.Now 同一时间基准（DateTime.UtcNow.Ticks * 1e-7），
             // 不能再用 TimeOfDay：那个每天归零，跨午夜会把间隔算成负数。
             double now = DateTime.UtcNow.Ticks * 1e-7;
+
+            // 局内头像旁的小图标：自己节流（布局 0.15s、悬停 0.05s），不放进 0.2s 巡检里。
+            try { TickBadges(now); }
+            catch (Exception e) { Log.Warn("局内组队图标失败: " + e.Message); }
+
             if (now < _nextPoll) return;
             _nextPoll = now + PollSeconds;
 
@@ -377,12 +385,20 @@ namespace TeammateCheckMod
             _panel.SetWanted(_showPanel);
         }
 
+        private void TickBadges(double now)
+        {
+            if (_badges == null) _badges = new BattleBadges(Log.Warn);
+            bool show = _enabled && _panel != null && _panel.Wanted;
+            _badges.Tick(now, show, _badgeLines);
+        }
+
         private void TickScan(double now)
         {
             if (!_enabled)
             {
                 _scanner.ClearLobby();
                 _panel.HideAll();
+                _badgeLines.Clear();
                 return;
             }
 
@@ -391,6 +407,8 @@ namespace TeammateCheckMod
             {
                 _scanner.ClearLobby();
                 _panel.HideAll();
+                // 局内拿不到房间时别把图标数据清掉；真回到大厅了再清。
+                if (!IsInBattle()) _badgeLines.Clear();
                 return;
             }
 
@@ -410,14 +428,16 @@ namespace TeammateCheckMod
             {
                 _scanner.ClearLobby();
                 _panel.HidePairs();
+                _badgeLines.Clear();
                 return;
             }
 
             _scanner.SetLobby(ids, names);
             _scanner.Tick(now, CardWindowOpen());
 
-            // 名片窗口开着、或配置了「只在选人页面显示」而已经离开选人页面时先让开，条件不满足再回来。
-            _panel.SetSuppressed(CardWindowOpen() || !IsPanelSceneAllowed());
+            // 名片窗口开着、已经开局（局内改用头像旁的小图标）、或配置了「只在选人页面显示」
+            // 而已经离开选人页面时先让开，条件不满足再回来。
+            _panel.SetSuppressed(CardWindowOpen() || IsInBattle() || !IsPanelSceneAllowed());
 
             if (!_scanner.IsDirty) return;
             _scanner.MarkClean();
@@ -443,10 +463,14 @@ namespace TeammateCheckMod
         {
             List<TeamGroup> groups = _scanner.Groups();
             List<string> lines = new List<string>();
-            for (int i = 0; i < groups.Count && i < 8; i++)
+            Dictionary<long, string> badgeLines = new Dictionary<long, string>();
+            for (int i = 0; i < groups.Count; i++)
             {
-                lines.Add(JoinNames(groups[i]) + " 疑似组队");
+                string line = JoinNames(groups[i]) + " 疑似组队";
+                if (i < 8) lines.Add(line);
+                for (int j = 0; j < groups[i].Ids.Count; j++) badgeLines[groups[i].Ids[j]] = line;
             }
+            _badgeLines = badgeLines;
 
             string signature = string.Join("|", lines);
             bool allowed = IsPanelSceneAllowed();
@@ -482,6 +506,45 @@ namespace TeammateCheckMod
                 sb.Append(StripTags(group.Names[i]));
             }
             return sb.ToString();
+        }
+
+        /// <summary>
+        /// 是否已经开局（对局进行中或结算中）。开局后右下角面板不再常驻，
+        /// 改由头像旁的小图标 + 悬停提示展示。选人页面一律不算开局。
+        /// </summary>
+        private static bool IsInBattle()
+        {
+            try
+            {
+                if (SimpleSingletonProvider<UIManager>.hasInstance)
+                {
+                    UIManager ui = SimpleSingletonProvider<UIManager>.inst;
+                    if (ui != null && ui.currentPanel != null && ui.currentPanel.config != null
+                        && ui.currentPanel.config.PanelType == UIPanelType.RoomHero) return false;
+                }
+            }
+            catch { }
+
+            try
+            {
+                GameLogicManager logic = SimpleSingletonProvider<GameLogicManager>.inst;
+                if (logic != null && logic.room != null && logic.room.roomController != null)
+                {
+                    RoomStateType state = logic.room.roomController.roomStateType;
+                    if (state == RoomStateType.RUNNING || state == RoomStateType.SETTLEMENT) return true;
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (!SimpleSingletonProvider<Core.Scene.SceneManager>.hasInstance) return false;
+                return SimpleSingletonProvider<Core.Scene.SceneManager>.inst.currentType.Value == Core.Scene.SceneType.Battle;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         /// <summary>
@@ -624,10 +687,10 @@ namespace TeammateCheckMod
                 "Key that hides / shows all panels. Use a Unity KeyCode name: F9, F8, Insert, Home, BackQuote, KeyPad1. Set None to disable.",
                 "すべてのパネルを隠す / 表示するキー。Unity の KeyCode 名（F9、F8、Insert、Home、BackQuote、KeyPad1 など）。None で無効。"));
             changed |= cfg.SetDefault("showPanel", true, ConfigDoc.Of(
-                "是否默认显示疑似组队面板。false 时只在日志里输出，按热键仍可唤出。",
-                "是否預設顯示疑似組隊面板。false 時只在日誌裡輸出，按熱鍵仍可喚出。",
-                "Whether to show the suspected-team panel by default. When false, results go to the log and the hotkey can still reveal it.",
-                "疑わしいチームのパネルを最初から表示するか。false ならログのみで、ホットキーで呼び出せます。"));
+                "是否默认显示疑似组队面板与局内头像旁的组队图标。false 时只在日志里输出，按热键仍可唤出。",
+                "是否預設顯示疑似組隊面板與局內頭像旁的組隊圖示。false 時只在日誌裡輸出，按熱鍵仍可喚出。",
+                "Whether to show the suspected-team panel and the in-match avatar icons by default. When false, results go to the log and the hotkey can still reveal them.",
+                "疑わしいチームのパネルと試合中のアイコンを最初から表示するか。false ならログのみで、ホットキーで呼び出せます。"));
             changed |= cfg.SetDefault("minTogether", 3, ConfigDoc.Of(
                 "近 N 局里同场累计达到多少次算疑似组队（本局也算一次，范围 2-20）。连续两局同场不受此值限制。",
                 "近 N 局裡同場累計達到多少次算疑似組隊（本局也算一次，範圍 2-20）。連續兩局同場不受此值限制。",
@@ -639,10 +702,10 @@ namespace TeammateCheckMod
                 "How many recent matches to scan per player (1-30). Higher is more accurate but sends more requests.",
                 "プレイヤーごとに遡る試合数（1-30）。大きいほど正確ですがリクエストも増えます。"));
             changed |= cfg.SetDefault("selectOnly", false, ConfigDoc.Of(
-                "是否只在房间选人页面显示面板。开启后局内不弹面板，结果仍写进日志。",
-                "是否只在房間選人頁面顯示面板。開啟後局內不彈面板，結果仍寫進日誌。",
-                "Only show the panel on the room hero-select screen. When on, mid-game panels stay hidden but results still go to the log.",
-                "ルームのキャラ選択画面でのみパネルを表示する。オンにすると試合中は表示せず、結果はログに残ります。"));
+                "是否只在房间选人页面显示面板。开启后房间等待页也不弹面板（局内一律只显示头像旁的小图标），结果仍写进日志。",
+                "是否只在房間選人頁面顯示面板。開啟後房間等待頁也不彈面板（局內一律只顯示頭像旁的小圖示），結果仍寫進日誌。",
+                "Only show the panel on the room hero-select screen. When on, the room waiting screen shows no panel either (in-match always uses the avatar icons); results still go to the log.",
+                "ルームのキャラ選択画面でのみパネルを表示する。オンにすると待機画面でも表示しません（試合中は常にアバター横のアイコンのみ）。結果はログに残ります。"));
             if (changed || firstLoad) cfg.SaveIfDirty();
 
             _enabled = cfg.GetBool("enabled", true);
