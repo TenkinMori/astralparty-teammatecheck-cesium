@@ -62,7 +62,14 @@ namespace TeammateCheckMod
 
         private bool _enabled = true;
         private bool _showPanel = true;
-        private bool _selectOnly = false;
+        private bool _showWaitPanel = true;        // 房间等待页（及其他非战斗界面）是否允许显示面板
+        private bool _showSelectPanel = true;      // 房间选人页（RoomHero）是否允许显示面板
+        private bool _showBattlePanel = false;     // 局内（战斗/结算）是否允许显示面板
+        private bool _hotkeyPanelOnly = false;     // true = 热键只切换面板，不影响局内头像旁图标
+        private bool _battlePanelAutoHide = false; // 进局内先自动隐藏面板（按热键可呼出）
+        private bool _battleAutoHidden;            // 本局被 battlePanelAutoHide 自动遮住了面板
+        private bool _wasInBattle;                 // 上一帧是否在局内（检测进出局内的边沿）
+        private bool _lastSceneAllowed;            // 上一帧的场景允许状态；变化时强制重算面板
         private int _minTogether = 3;
         private int _maxRecords = 20;
         private KeyCode _toggleKey = KeyCode.F9;
@@ -86,11 +93,11 @@ namespace TeammateCheckMod
         private string _loggedSignature;
 
         public override string Name { get { return "对队友进行大调查"; } }
-        public override string Version { get { return "1.3.0"; } }
+        public override string Version { get { return "1.4.0"; } }
         public override string Author { get { return "TenkinMori"; } }
         public override string Description
         {
-            get { return "别人隐藏的资料和战绩照样摊开看；开局还会静默比对当前房间每个人的近期战绩，把疑似组队的人合并成一组列出，局内在头像旁标出。"; }
+            get { return "别人隐藏的资料和战绩照样摊开看；开局还会静默比对当前房间每个人的近期战绩，把疑似组队的人合并成一组列出，局内在头像旁标出。等待页/选人页/局内面板可分别控制。"; }
         }
 
         public override void OnInitialize()
@@ -104,7 +111,11 @@ namespace TeammateCheckMod
                 + "，minTogether=" + _minTogether
                 + "，maxRecords=" + _maxRecords
                 + "，showPanel=" + _showPanel
-                + "，selectOnly=" + _selectOnly
+                + "，showWaitPanel=" + _showWaitPanel
+                + "，showSelectPanel=" + _showSelectPanel
+                + "，showBattlePanel=" + _showBattlePanel
+                + "，hotkeyPanelOnly=" + _hotkeyPanelOnly
+                + "，battlePanelAutoHide=" + _battlePanelAutoHide
                 + "，toggleKey=" + _toggleKey);
             Log.Info("字段: 名片窗口=" + (WindowField != null)
                 + "，名片数据=" + (CareerField != null)
@@ -118,12 +129,32 @@ namespace TeammateCheckMod
         {
             ReadConfig(false);
             CreateScanner();
-            if (!_enabled) { Restore(); _panel.HideAll(); }
+            if (!_enabled)
+            {
+                Restore();
+                _panel.HideAll();
+                _battleAutoHidden = false;
+                _wasInBattle = false;
+            }
+            else
+            {
+                // 热重载后按当前场景重算自动隐藏与场景抑制，避免旧标志/旧配置把面板多遮一整个局。
+                bool inBattle = IsInBattle();
+                _wasInBattle = inBattle;
+                _battleAutoHidden = inBattle && _battlePanelAutoHide && _showBattlePanel;
+                bool allowed = IsPanelSceneAllowed();
+                _lastSceneAllowed = allowed;
+                _panel.SetSuppressed(CardWindowOpen() || !allowed || _battleAutoHidden);
+            }
             Log.Info("配置已更新: enabled=" + _enabled
                 + "，minTogether=" + _minTogether
                 + "，maxRecords=" + _maxRecords
                 + "，showPanel=" + _showPanel
-                + "，selectOnly=" + _selectOnly
+                + "，showWaitPanel=" + _showWaitPanel
+                + "，showSelectPanel=" + _showSelectPanel
+                + "，showBattlePanel=" + _showBattlePanel
+                + "，hotkeyPanelOnly=" + _hotkeyPanelOnly
+                + "，battlePanelAutoHide=" + _battlePanelAutoHide
                 + "，toggleKey=" + _toggleKey);
         }
 
@@ -138,6 +169,10 @@ namespace TeammateCheckMod
 
         public override void OnUpdate()
         {
+            // 局内进出边沿：每一局按配置重新设定面板状态（上一局热键切换的状态不延续）。
+            try { TickBattleGate(); }
+            catch (Exception e) { Log.Warn("局内面板状态切换失败: " + e.Message); }
+
             // 热键每帧查（不能放进 0.2s 节流里，否则按一下可能整段被跳过）。
             try { TickHotkey(); }
             catch (Exception e) { Log.Warn("热键检查失败: " + e.Message); }
@@ -180,11 +215,39 @@ namespace TeammateCheckMod
             if (!edge) return;
             if (InputService.IsKeyboardCaptured) return;   // 正在打字就别抢键
 
+            // 局内自动隐藏状态下的第一次按热键：只是把被自动遮住的面板呼出来（不让 Wanted 被翻成 false）。
+            if (_battleAutoHidden)
+            {
+                _battleAutoHidden = false;
+                _panel.SetWanted(true);
+                _panel.SetSuppressed(CardWindowOpen() || !IsPanelSceneAllowed());
+                Log.Info("面板已显示（" + _toggleKey + " 再按一次隐藏）。");
+                return;
+            }
+
             bool wanted = !_panel.Wanted;
             _panel.SetWanted(wanted);
             Log.Info(wanted
                 ? "面板已显示（" + _toggleKey + " 再按一次隐藏）。"
                 : "面板已隐藏（" + _toggleKey + " 再按一次显示）。");
+        }
+
+        /// <summary>
+        /// 局内进出边沿：每次进入/离开局内都把 _panel.Wanted 重置为配置里的 showPanel，
+        /// 这样上一局按热键切换的面板开关不会带到下一局（下一局依旧按配置项显隐）。
+        /// 进入局内且开了 battlePanelAutoHide 时，先把面板自动遮挡住
+        /// （_battleAutoHidden=true，只遮面板，不影响头像旁图标）。
+        /// </summary>
+        private void TickBattleGate()
+        {
+            if (!_enabled) { _battleAutoHidden = false; _wasInBattle = false; return; }
+
+            bool inBattle = IsInBattle();
+            if (inBattle == _wasInBattle) return;
+            _wasInBattle = inBattle;
+
+            if (_panel != null) _panel.SetWanted(_showPanel);   // 每局按配置重置开关
+            _battleAutoHidden = inBattle && _battlePanelAutoHide && _showBattlePanel;
         }
 
         // ---------------------------------------------------------------- 名片
@@ -388,7 +451,9 @@ namespace TeammateCheckMod
         private void TickBadges(double now)
         {
             if (_badges == null) _badges = new BattleBadges(Log.Warn);
-            bool show = _enabled && _panel != null && _panel.Wanted;
+            // hotkeyPanelOnly=true：图标不受热键与 showPanel 影响，只要 mod 启用就显示；
+            // false（默认）：与原版一致，随 _panel.Wanted（showPanel 初始值 + 热键）显隐。
+            bool show = _enabled && (_hotkeyPanelOnly || (_panel != null && _panel.Wanted));
             _badges.Tick(now, show, _badgeLines);
         }
 
@@ -402,13 +467,28 @@ namespace TeammateCheckMod
                 return;
             }
 
+            // 是否允许当前场景显示面板：等待页 / 选人页 / 局内分别由三个配置控制。
+            // 允许状态变化时重置 _panelState，好让 PushPanel 重新评估（如从选人页进局内时
+            // scanner 已不 dirty，不会自己重推）。
+            bool allowed = IsPanelSceneAllowed();
+            bool gateChanged = allowed != _lastSceneAllowed;
+            if (gateChanged) _lastSceneAllowed = allowed;
+
             RoomInfo room = GetRoom();
             if (room == null || room.Players == null || room.Players.Count == 0)
             {
-                _scanner.ClearLobby();
-                _panel.HideAll();
-                // 局内拿不到房间时别把图标数据清掉；真回到大厅了再清。
-                if (!IsInBattle()) _badgeLines.Clear();
+                if (!IsInBattle())
+                {
+                    _scanner.ClearLobby();
+                    _panel.HideAll();
+                    _badgeLines.Clear();
+                }
+                else
+                {
+                    // 局内拿不到房间数据时保留上次扫描结果与图标数据：只按当前场景设置切换面板显示。
+                    _panel.SetSuppressed(CardWindowOpen() || !allowed || _battleAutoHidden);
+                    if (gateChanged) OnPanelGateChanged();
+                }
                 return;
             }
 
@@ -435,12 +515,19 @@ namespace TeammateCheckMod
             _scanner.SetLobby(ids, names);
             _scanner.Tick(now, CardWindowOpen());
 
-            // 名片窗口开着、已经开局（局内改用头像旁的小图标）、或配置了「只在选人页面显示」
-            // 而已经离开选人页面时先让开，条件不满足再回来。
-            _panel.SetSuppressed(CardWindowOpen() || IsInBattle() || !IsPanelSceneAllowed());
+            // 名片窗口开着时让开；场景是否允许由 IsPanelSceneAllowed() 决定（局内不再被无条件压掉）。
+            _panel.SetSuppressed(CardWindowOpen() || !allowed || _battleAutoHidden);
+            if (gateChanged) OnPanelGateChanged();
 
             if (!_scanner.IsDirty) return;
             _scanner.MarkClean();
+            PushPanel();
+        }
+
+        /// <summary>场景允许状态变化后：清掉面板去重签名并立刻重新评估面板（显示/隐藏/换行）。</summary>
+        private void OnPanelGateChanged()
+        {
+            _panelState = null;
             PushPanel();
         }
 
@@ -474,14 +561,16 @@ namespace TeammateCheckMod
 
             string signature = string.Join("|", lines);
             bool allowed = IsPanelSceneAllowed();
-            bool visible = _showPanel && allowed && lines.Count > 0;
+            // 这里只决定“内容是否有”——不看 _showPanel：实际显隐由 _panel.Wanted 控制，
+            // 这样 showPanel=false 时按热键也能把内容显示出来（和配置说明一致）。
+            bool hasContent = allowed && lines.Count > 0;
 
             // 显隐状态也要参与去重：面板被藏起来之后，即便内容没变也得重新 Show 一次。
-            string state = (visible ? "1|" : "0|") + signature;
+            string state = (hasContent ? "1|" : "0|") + signature;
             if (state != _panelState)
             {
                 _panelState = state;
-                if (visible) _panel.ShowPairs("疑似组队", lines);
+                if (hasContent) _panel.ShowPairs("疑似组队", lines);
                 else _panel.HidePairs();
             }
 
@@ -548,13 +637,20 @@ namespace TeammateCheckMod
         }
 
         /// <summary>
-        /// 配置了「只在选人页面显示」时，只有房间角色选择面板（RoomHero）才允许出面板；
+        /// 按场景决定是否允许显示面板：局内（战斗/结算）看 showBattlePanel；
+        /// 非局内时选人页（RoomHero）看 showSelectPanel，其余（房间等待页及其他非战斗界面）看 showWaitPanel。
         /// 扫描本身不受影响，结果照样进日志。
         /// </summary>
         private bool IsPanelSceneAllowed()
         {
-            if (!_selectOnly) return true;
+            if (IsInBattle()) return _showBattlePanel;
+            if (IsRoomHeroPanel()) return _showSelectPanel;
+            return _showWaitPanel;
+        }
 
+        /// <summary>当前是否在房间选人页（RoomHero）。读取 UIManager.currentPanel 的面板类型，异常时返回 false。</summary>
+        private static bool IsRoomHeroPanel()
+        {
             try
             {
                 if (!SimpleSingletonProvider<UIManager>.hasInstance) return false;
@@ -687,10 +783,10 @@ namespace TeammateCheckMod
                 "Key that hides / shows all panels. Use a Unity KeyCode name: F9, F8, Insert, Home, BackQuote, KeyPad1. Set None to disable.",
                 "すべてのパネルを隠す / 表示するキー。Unity の KeyCode 名（F9、F8、Insert、Home、BackQuote、KeyPad1 など）。None で無効。"));
             changed |= cfg.SetDefault("showPanel", true, ConfigDoc.Of(
-                "是否默认显示疑似组队面板与局内头像旁的组队图标。false 时只在日志里输出，按热键仍可唤出。",
-                "是否預設顯示疑似組隊面板與局內頭像旁的組隊圖示。false 時只在日誌裡輸出，按熱鍵仍可喚出。",
-                "Whether to show the suspected-team panel and the in-match avatar icons by default. When false, results go to the log and the hotkey can still reveal them.",
-                "疑わしいチームのパネルと試合中のアイコンを最初から表示するか。false ならログのみで、ホットキーで呼び出せます。"));
+                "是否默认显示疑似组队面板与局内头像旁的组队图标。false 时只在日志里输出，按热键仍可唤出面板。开启 hotkeyPanelOnly 后图标不受此项与热键影响，始终显示。",
+                "是否預設顯示疑似組隊面板與局內頭像旁的組隊圖示。false 時只在日誌裡輸出，按熱鍵仍可喚出面板。開啟 hotkeyPanelOnly 後圖示不受此項與熱鍵影響，始終顯示。",
+                "Whether to show the suspected-team panel and the in-match avatar icons by default. When false, results go to the log and the hotkey can still reveal the panel. With hotkeyPanelOnly enabled, the icons ignore this option and the hotkey and stay visible.",
+                "疑わしいチームのパネルと試合中のアイコンを最初から表示するか。false ならログのみで、ホットキーでパネルを呼び出せます。hotkeyPanelOnly をオンにすると、アイコンはこの設定とホットキーの影響を受けず常に表示されます。"));
             changed |= cfg.SetDefault("minTogether", 3, ConfigDoc.Of(
                 "近 N 局里同场累计达到多少次算疑似组队（本局也算一次，范围 2-20）。连续两局同场不受此值限制。",
                 "近 N 局裡同場累計達到多少次算疑似組隊（本局也算一次，範圍 2-20）。連續兩局同場不受此值限制。",
@@ -701,16 +797,54 @@ namespace TeammateCheckMod
                 "每個玩家往回查多少局戰績（範圍 1-30）。值越大越準，但請求也越多。",
                 "How many recent matches to scan per player (1-30). Higher is more accurate but sends more requests.",
                 "プレイヤーごとに遡る試合数（1-30）。大きいほど正確ですがリクエストも増えます。"));
-            changed |= cfg.SetDefault("selectOnly", false, ConfigDoc.Of(
-                "是否只在房间选人页面显示面板。开启后房间等待页也不弹面板（局内一律只显示头像旁的小图标），结果仍写进日志。",
-                "是否只在房間選人頁面顯示面板。開啟後房間等待頁也不彈面板（局內一律只顯示頭像旁的小圖示），結果仍寫進日誌。",
-                "Only show the panel on the room hero-select screen. When on, the room waiting screen shows no panel either (in-match always uses the avatar icons); results still go to the log.",
-                "ルームのキャラ選択画面でのみパネルを表示する。オンにすると待機画面でも表示しません（試合中は常にアバター横のアイコンのみ）。結果はログに残ります。"));
+            // 旧版 selectOnly（只在 RoomHero 选人页显示）迁移到三阶段配置：
+            // 先读出旧值并删除旧键；旧值 true 时按等价语义强制写 showWaitPanel=false / showSelectPanel=true /
+            // showBattlePanel=false，旧值 false 时保留新键默认值 true/true/false。之后由 SaveIfDirty 落盘。
+            bool hasLegacySelectOnly = cfg.Has("selectOnly");
+            bool legacySelectOnly = hasLegacySelectOnly && cfg.GetBool("selectOnly", false);
+            if (hasLegacySelectOnly) { cfg.Remove("selectOnly"); changed = true; }
+            changed |= cfg.SetDefault("showWaitPanel", true, ConfigDoc.Of(
+                "是否在房间等待页（及其他非战斗界面）显示疑似组队面板。关闭后该阶段不显示面板（扫描照跑，结果写日志）；选人页与局内分别由 showSelectPanel / showBattlePanel 控制。",
+                "是否在房間等待頁（及其他非戰鬥介面）顯示疑似組隊面板。關閉後該階段不顯示面板（掃描照跑，結果寫日誌）；選人頁與局內分別由 showSelectPanel / showBattlePanel 控制。",
+                "Whether to show the suspected-team panel on the room waiting screen (and other non-battle screens). Turn off to hide the panel there (scanning and logs continue); the hero-select screen and matches are controlled separately by showSelectPanel / showBattlePanel.",
+                "ルーム待機画面（およびその他の非戦闘画面）で疑わしいチームのパネルを表示するか。オフにするとこの画面では非表示（スキャンとログは継続）。キャラ選択画面と試合中は showSelectPanel / showBattlePanel で個別に制御します。"));
+            changed |= cfg.SetDefault("showSelectPanel", true, ConfigDoc.Of(
+                "是否在房间选人页（RoomHero）显示疑似组队面板。关闭后选人页不显示面板（扫描照跑，结果写日志）；等待页与局内分别独立控制。",
+                "是否在房間選人頁（RoomHero）顯示疑似組隊面板。關閉後選人頁不顯示面板（掃描照跑，結果寫日誌）；等待頁與局內分別獨立控制。",
+                "Whether to show the suspected-team panel on the room hero-select screen. Turn off to hide the panel there (scanning and logs continue); the waiting screen and matches are controlled independently.",
+                "ルームのキャラ選択画面（RoomHero）で疑わしいチームのパネルを表示するか。オフにするとこの画面では非表示（スキャンとログは継続）。待機画面と試合中は個別に制御します。"));
+            changed |= cfg.SetDefault("showBattlePanel", false, ConfigDoc.Of(
+                "是否在局内（战斗/结算）显示疑似组队面板。默认 false；开启后局内也能看到并拖动面板、点名字开名片（可用热键呼出/隐藏），不再只有头像旁的小图标。",
+                "是否在局內（戰鬥/結算）顯示疑似組隊面板。預設 false；開啟後局內也能看到並拖動面板、點名字開名片（可用熱鍵呼出/隱藏），不再只有頭像旁的小圖示。",
+                "Whether to show the suspected-team panel in battle / settlement. Default false; when on the panel is usable in-match too (hotkey can show/hide it), not just the avatar icons.",
+                "試合中（戦闘/精算）でも疑わしいチームのパネルを表示するか。既定は false。オンにすると試合中もパネルを表示でき（ホットキーで表示/非表示）、アバター横のアイコンだけではなくなります。"));
+            changed |= cfg.SetDefault("hotkeyPanelOnly", false, ConfigDoc.Of(
+                "开启后热键只隐藏/显示疑似组队面板，不影响局内头像旁的组队图标；即使 showPanel=false，图标也照常显示（只受 enabled 总开关控制）。关闭（默认）时和以前一样：图标随 showPanel 初始值显示，并和面板一起受热键切换。",
+                "開啟後熱鍵只隱藏/顯示疑似組隊面板，不影響局內頭像旁的組隊圖示；即使 showPanel=false，圖示也照常顯示（只受 enabled 總開關控制）。關閉（預設）時和以前一樣：圖示隨 showPanel 初始值顯示，並和面板一起受熱鍵切換。",
+                "When on, the hotkey only hides/shows the suspected-team panel and does not affect the in-match avatar icons; the icons stay visible even when showPanel=false (controlled only by enabled). When off (default), behavior is as before: icons follow showPanel and toggle with the hotkey together with the panel.",
+                "オンにするとホットキーは疑わしいチームのパネルだけを表示/非表示にし、試合中のアバター横アイコンには影響しません。showPanel=false でもアイコンは表示されます（enabled のみで制御）。オフ（既定）は従来どおり、アイコンは showPanel に従い、パネルと一緒にホットキーで切り替わります。"));
+            changed |= cfg.SetDefault("battlePanelAutoHide", false, ConfigDoc.Of(
+                "开启后进入局内时先自动隐藏疑似组队面板，可按热键重新呼出（需 showBattlePanel=true；不影响头像旁的组队图标）。默认 false：进局内直接显示面板。每局进场都会按此重置。",
+                "開啟後進入局內時先自動隱藏疑似組隊面板，可按熱鍵重新呼出（需 showBattlePanel=true；不影響頭像旁的組隊圖示）。預設 false：進局内直接顯示面板。每局進場都會按此重置。",
+                "When on, the suspected-team panel is auto-hidden when a match starts (press the hotkey to bring it back; requires showBattlePanel=true; avatar icons are unaffected). Default false: show the panel immediately in-match. Reset every match.",
+                "オンにすると試合開始時に疑わしいチームのパネルを自動で隠します（ホットキーで再表示可能。showBattlePanel=true が必要。アバター横アイコンには影響しません）。既定 false は試合中にそのまま表示します。試合ごとにリセットされます。"));
+            if (legacySelectOnly)
+            {
+                // 旧 selectOnly=true 的等价语义：选人页显示、等待页不显示、局内只显示头像旁图标。
+                cfg.Set("showWaitPanel", false);
+                cfg.Set("showSelectPanel", true);
+                cfg.Set("showBattlePanel", false);
+                changed = true;
+            }
             if (changed || firstLoad) cfg.SaveIfDirty();
 
             _enabled = cfg.GetBool("enabled", true);
             _showPanel = cfg.GetBool("showPanel", true);
-            _selectOnly = cfg.GetBool("selectOnly", false);
+            _showWaitPanel = cfg.GetBool("showWaitPanel", true);
+            _showSelectPanel = cfg.GetBool("showSelectPanel", true);
+            _showBattlePanel = cfg.GetBool("showBattlePanel", false);
+            _hotkeyPanelOnly = cfg.GetBool("hotkeyPanelOnly", false);
+            _battlePanelAutoHide = cfg.GetBool("battlePanelAutoHide", false);
             _minTogether = Math.Max(2, Math.Min(20, cfg.GetInt("minTogether", 3)));
             _maxRecords = Math.Max(1, Math.Min(30, cfg.GetInt("maxRecords", 20)));
             _toggleKey = ParseKey(cfg.GetString("toggleKey", "F9"), KeyCode.F9);

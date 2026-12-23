@@ -14,8 +14,9 @@
 2. **开局查组队**：进房间后静默把同房间每个人的近期战绩过一遍，统计两两同场次数
    （**本局算一次**），累计 ≥3 次、或者出现过**连续两局**同场，就判为疑似组队；
    一起组队的几个人会合并成一组显示（`A、B、C 疑似组队`），不会把两两组合各列一行。
-   房间和选人页面默认在右下角显示面板。**开局后面板收起**，改为在疑似组队玩家的头像左侧
-   显示一个小图标，鼠标移上去才弹出这一组的提示框。
+   房间等待页和选人页默认在右下角显示面板（分别由 `showWaitPanel` / `showSelectPanel` 控制）。
+   **开局后面板收起**，改为在疑似组队玩家的头像左侧显示一个小图标，鼠标移上去才弹出这一组的提示框；
+   需要在局内也显示面板时把 `showBattlePanel` 打开。
 
 - 自己的名片不动：你自己的「隐藏」开关照常生效，别人仍然看不到你隐藏的东西
 - 别人名片关掉后，开关按原值还原，不会污染后续的名片
@@ -52,13 +53,15 @@
 - **点一下面板**：在旁边展开「房间成员」列表（比主面板窄一些），列出本房间所有真人（自己带「（我）」）；
   再点一下收起。点列表里的名字 → 直接打开他的名片（走游戏自己的看名片流程，
   所以隐藏的资料/战绩也会按本模组的效果展开）
-- **F9**：一键隐藏 / 显示**所有**自绘界面（疑似组队面板 + 成员列表 + 局内图标），再按一次恢复。
-  默认 `F9`，可在配置里改
+- **F9**：默认一键隐藏 / 显示**所有**自绘界面（疑似组队面板 + 成员列表 + 局内图标），再按一次恢复。
+  默认 `F9`，可在配置里改；配置 `hotkeyPanelOnly=true` 后热键**只**隐藏/显示面板与成员列表，局内图标
+  不受热键与 `showPanel` 影响，始终显示（仅 `enabled=false` 时关闭）
 - 没有命中时面板显示「暂未发现疑似组队」，但仍然可以点开成员列表
 
 ### 局内组队标识
 
 开局和结算时，右下角面板与成员列表会自动收起。回到房间后，面板按原设置显示。
+把 `showBattlePanel` 打开后，局内也会显示面板（可用热键呼出/隐藏），头像旁图标照常保留。
 
 - 疑似组队的玩家头像左侧会出现粉色圆形图标。鼠标悬停时显示同组玩家的名字，移开后提示消失。图标不拦截点击。
 - 如果头像旁已有工具箱标识，组队图标会排在它左侧。左侧空间不足时，组队图标改排在它下方。
@@ -70,7 +73,7 @@
 
 ### 配置
 
-配置文件 `AstralParty_ModLoader/configs/TeammateCheckMod.json`（首次启动自动补齐所有键，带中英日多语言说明；老配置文件里的旧键会保留，缺的键按默认值补上）：
+配置文件 `AstralParty_ModLoader/configs/TeammateCheckMod.json`（首次启动自动补齐所有键，带中英日多语言说明；已有键的值会保留，缺的键按默认值补上；旧版 `selectOnly` 会自动迁移并删除，见下文）：
 
 ```json
 {
@@ -78,7 +81,11 @@
   "minTogether": 3,
   "maxRecords": 20,
   "showPanel": true,
-  "selectOnly": false,
+  "showWaitPanel": true,
+  "showSelectPanel": true,
+  "showBattlePanel": false,
+  "hotkeyPanelOnly": false,
+  "battlePanelAutoHide": false,
   "toggleKey": "F9",
   "_comments": { "...": "自动生成的多语言说明，可忽略" }
 }
@@ -89,11 +96,19 @@
 | `enabled` | `true` | 总开关 |
 | `minTogether` | `3` | 同场累计多少次（本局也算一次）算疑似组队；连续两局同场不受此值限制（范围 2-20，写超范围会夹回） |
 | `maxRecords` | `20` | 每人往回查多少局（范围 1-30） |
-| `showPanel` | `true` | 启动时是否显示面板与局内图标（关掉后只写日志，热键仍可唤出） |
-| `selectOnly` | `false` | 只在房间选人页面显示面板；开启后房间等待页也不弹面板（局内一律只有头像旁图标；扫描照跑，命中仍写日志） |
-| `toggleKey` | `"F9"` | 隐藏/显示所有面板与局内图标的快捷键，写 `KeyCode` 名（如 `F9`、`Delete`、`O`）；`None` 表示不用快捷键 |
+| `showPanel` | `true` | 启动时是否显示面板与局内图标（关掉后只写日志，热键仍可唤出面板）；开启 `hotkeyPanelOnly` 后图标不受此项影响 |
+| `showWaitPanel` | `true` | 房间等待页（及其他非战斗界面）是否显示面板；关闭后只写日志，扫描照跑 |
+| `showSelectPanel` | `true` | 房间选人页（`RoomHero`）是否显示面板；关闭后只写日志，扫描照跑 |
+| `showBattlePanel` | `false` | 局内（战斗/结算）是否显示面板；开启后局内也能看到并拖动面板、点名字开名片 |
+| `hotkeyPanelOnly` | `false` | 开启后热键只隐藏/显示面板，不影响局内头像旁图标；即使 `showPanel=false` 图标也显示（只受 `enabled` 控制） |
+| `battlePanelAutoHide` | `false` | 开启后进局内先自动隐藏面板（仍可按热键呼出）；需 `showBattlePanel=true`，不影响头像旁图标；每局进场重置 |
+| `toggleKey` | `"F9"` | 隐藏/显示自绘界面的快捷键，写 `KeyCode` 名（如 `F9`、`Delete`、`O`）；`None` 表示不用快捷键。默认同时切换面板（含成员列表）与局内图标；开启 `hotkeyPanelOnly` 后只切换面板、图标不受影响 |
 
 改完保存即时热重载（约 1 秒内生效），不用重启游戏；上表所有键都会立刻按新值走。
+
+> 旧版（1.3.0）的 `selectOnly` 会在首次加载时自动迁移到三阶段配置并从配置文件删除：
+> `selectOnly=true` → `showWaitPanel=false`、`showSelectPanel=true`、`showBattlePanel=false`（仅选人页显示面板，等待页不弹，局内只有头像旁图标）；
+> `selectOnly=false` → `showWaitPanel=true`、`showSelectPanel=true`、`showBattlePanel=false`（与旧默认一致）。
 
 ## 原理
 
@@ -191,8 +206,9 @@ else { list_FightData.visible = false; txt_FightDataTip.text = 1035.GetLocal(...
   `com_Head` 定位（动画中的槽会转/缩放，拿它定位会抖），`touchable = false` 不挡点击，
   悬停靠轮询鼠标坐标（0.05 s）做命中；槽上有名为 `ToysBadgeMod.Badge` 的可见子对象时，
   根据它的实际位置和尺寸将组队图标排在左侧或下方。
-- 开了 `selectOnly` 时，只有当前面板是选人页（`UIManager.currentPanel.config.PanelType == UIPanelType.RoomHero`）
-  才出面板；判定走面板类型而不是场景类型，因为大厅、房间、局内都在 `SceneType.Home` 下。
+- 面板按场景分三段控制：局内（`IsInBattle()`）看 `showBattlePanel`；非局内时面板类型是选人页
+  （`UIManager.currentPanel.config.PanelType == UIPanelType.RoomHero`）看 `showSelectPanel`，其余看
+  `showWaitPanel`。判定走面板类型而不是场景类型，因为大厅、房间、局内都在 `SceneType.Home` 下。
 - 每人一份缓存（30 分钟），换房间/换局时只补查名单里的新面孔；4 人满员时首次约 4×(1+20) 次请求。
 - 点成员列表里的一行，调的是 `AccountLogic.RequestGetShowPlayerC2S(id, nick, lv, headIcon, labelData, null)`
   —— 和游戏自己的 `UICom_RoomPlayer.ShowAccountInfo()` 同一条路子（看自己时按游戏约定传 `0`）。
@@ -205,7 +221,7 @@ else { list_FightData.visible = false; txt_FightDataTip.text = 1035.GetLocal(...
 
 ## 验证
 
-- 启动日志：`配置: enabled=True，minTogether=3，maxRecords=20，showPanel=True，selectOnly=False，toggleKey=F9`
+- 启动日志：`配置: enabled=True，minTogether=3，maxRecords=20，showPanel=True，showWaitPanel=True，showSelectPanel=True，showBattlePanel=False，hotkeyPanelOnly=False，battlePanelAutoHide=False，toggleKey=F9`
   以及 `字段: 名片窗口=True，名片数据=True，统计刷新=True，战绩刷新=True`
 - 打开一个隐藏了资料的玩家名片：`名片：已强制展开对方隐藏内容（统计=有，战绩=N 条，刷新=True/True）`
 - 关掉名片：`名片已关闭：隐藏开关已还原。`
@@ -227,7 +243,7 @@ else { list_FightData.visible = false; txt_FightDataTip.text = 1035.GetLocal(...
 产物：
 
 - `dist/TeammateCheckMod/{TeammateCheckMod.dll,TeammateCheckMod.json,icon.png}`
-- `dist/TeammateCheckMod-1.3.0.zip`
+- `dist/TeammateCheckMod-1.4.0.zip`
 
 `lib/CesiumLoader.SDK.dll` 取自游戏 `AstralParty_ModLoader/sdk`（3.8.1），
 `refs/game` 是当前版本的游戏程序集，仅用于编译引用，不会打进 mod。
@@ -263,6 +279,18 @@ else { list_FightData.visible = false; txt_FightDataTip.text = 1035.GetLocal(...
 - 只处理「看别人的名片」和「当前房间的组队比对」；队伍/结算里的其他展示入口不在本版范围内。
 
 ## 更新日志
+
+### 1.4.0
+
+- 新增三阶段面板控制：`showWaitPanel`（等待页/非战斗）、`showSelectPanel`（选人页 `RoomHero`）、
+  `showBattlePanel`（局内战斗/结算），默认 `true/true/false`，与 1.3.0 默认行为一致。
+- 旧配置 `selectOnly` 自动迁移后删除：`true` 映射为 `showWaitPanel=false、showSelectPanel=true、showBattlePanel=false`，
+  效果与旧语义一致（仅选人页显示面板、等待页不弹、局内只有头像旁图标）。
+- 新增配置 `hotkeyPanelOnly`（默认 `false`）：开启后热键只切换面板显隐，局内头像旁图标不受热键与
+  `showPanel` 影响，始终显示（仅 `enabled=false` 关闭）。
+- 新增配置 `battlePanelAutoHide`（默认 `false`）：`showBattlePanel=true` 时进局内先自动隐藏面板，按热键可呼出；
+  每局进出场把面板开关重置为配置 `showPanel`，上一局热键切换的状态不会带到下一局。
+- 修复 `showPanel=false` 时按热键唤不出面板的问题。
 
 ### 1.3.0
 
